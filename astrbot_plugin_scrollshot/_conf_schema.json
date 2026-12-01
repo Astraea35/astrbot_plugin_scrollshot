@@ -1,0 +1,8 @@
+{
+  "enable_avif": {
+    "description": "导出 AVIF 长图",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后以文件发送 AVIF。关闭后输出 PNG，HDR PNG 仍以文件发送。"
+  }
+}
