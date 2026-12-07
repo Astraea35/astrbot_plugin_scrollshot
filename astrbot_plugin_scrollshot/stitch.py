@@ -6,9 +6,9 @@ import cv2
 import numpy as np
 
 if __package__:
-    from .color import HDR_TRANSFERS, PRIMARIES, StitchError, hdr_frames, probe, save_avif, tag_hdr_png
+    from .color import AVIF_MAX_HEIGHT, HDR_TRANSFERS, StitchError, encode_heic, probe, save_avif, tonemapped_frames
 else:
-    from color import HDR_TRANSFERS, PRIMARIES, StitchError, hdr_frames, probe, save_avif, tag_hdr_png
+    from color import AVIF_MAX_HEIGHT, HDR_TRANSFERS, StitchError, encode_heic, probe, save_avif, tonemapped_frames
 
 MAX_SECONDS = 60
 MAX_ROWS = 18_000
@@ -76,7 +76,10 @@ def offset(previous: np.ndarray, current: np.ndarray) -> int | None:
 
     groups = [[match for match in matches if abs(match - candidate) <= 2] for candidate in matches]
     agreeing = max(groups, key=lambda group: (len(group), abs(group[0]) > 2), default=[])
-    if len(agreeing) >= 2 and (abs(agreeing[0]) > 2 or cv2.absdiff(previous, current).mean() <= 2):
+    # Fixed controls can change while several bands of page content stay aligned.
+    if len(agreeing) >= 2 and (
+        len(agreeing) >= 3 or abs(agreeing[0]) > 2 or cv2.absdiff(previous, current).mean() <= 2
+    ):
         return agreeing[len(agreeing) // 2]
     if float(cv2.absdiff(previous, current).mean()) <= 0.65:
         return 0
@@ -174,17 +177,9 @@ def find_positions(source: Path, sample_fps: int, extra: frozenset[int] = frozen
     return (width, height, lowest, highest, first_index, last_index, pieces, seam), refine
 
 
-def stitch(source: Path, target: Path, *, color: dict | None = None) -> tuple[int, int]:
+def stitch(source: Path, target: Path, *, color: dict | None = None, png_fallback: Path | None = None) -> tuple[int, int]:
     color = probe(source) if color is None else color
-    transfer = color.get("color_transfer")
-    hdr = transfer in HDR_TRANSFERS
-    primary = color.get("color_primaries")
-    if hdr and primary not in PRIMARIES:
-        if color.get("color_space") == "bt2020nc" and primary in (None, "unknown"):
-            primary = "bt2020"
-        else:
-            raise StitchError("录屏的 HDR 色域无法识别，请发送 iPhone 原始录屏文件。")
-
+    hdr = color.get("color_transfer") in HDR_TRANSFERS
     sample_fps = SAMPLE_FPS
     try:
         layout, refine = find_positions(source, sample_fps)
@@ -194,10 +189,15 @@ def stitch(source: Path, target: Path, *, color: dict | None = None) -> tuple[in
     if refine:
         layout, _ = find_positions(source, sample_fps, extra=refine)
     width, height, lowest, highest, first_index, last_index, pieces, seam = layout
-    canvas = np.empty((height + highest - lowest, width, 3), dtype=np.uint16 if hdr else np.uint8)
+    rows = height + highest - lowest
+    if target.suffix.lower() == ".avif" and rows > AVIF_MAX_HEIGHT:
+        if png_fallback is None:
+            raise StitchError(f"长图超过 AVIF 兼容高度 {AVIF_MAX_HEIGHT} 像素，请将输出路径改为 .heic 或 .png。")
+        target = target.with_suffix(".heic")
+    canvas = np.empty((rows, width, 3), dtype=np.uint8)
     selected = {first_index, last_index, *pieces}
     missing = selected.copy()
-    render_frames = hdr_frames(source, selected, width, height, color) if hdr else frames(source, selected)
+    render_frames = tonemapped_frames(source, selected, width, height, color) if hdr else frames(source, selected)
     for index, frame in render_frames:
         if frame.shape[:2] != (height, width):
             frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
@@ -212,26 +212,37 @@ def stitch(source: Path, target: Path, *, color: dict | None = None) -> tuple[in
 
     if missing:
         raise StitchError("录屏文件未能完整读出，请重新发送。")
+    if target.suffix.lower() == ".heic":
+        try:
+            heic = encode_heic(canvas)
+        except StitchError:
+            if png_fallback is None:
+                raise
+            target = png_fallback
+        else:
+            target.write_bytes(heic)
+            return width, rows
+
     success, png = cv2.imencode(".png", canvas, [cv2.IMWRITE_PNG_COMPRESSION, 3])
     if not success:
         raise StitchError("生成 PNG 失败。")
     png = png.tobytes()
     if target.suffix.lower() == ".avif":
-        save_avif(png, target, primary if hdr else "bt709", transfer if hdr else "iec61966-2-1")
+        save_avif(png, target)
     else:
-        target.write_bytes(tag_hdr_png(png, primary, transfer) if hdr else png)
-    return width, canvas.shape[0]
+        target.write_bytes(png)
+    return width, rows
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="从竖屏滚动录屏生成 PNG 或 AVIF 长图。")
+    parser = argparse.ArgumentParser(description="从竖屏滚动录屏生成 PNG、AVIF 或 HEIC 长图。")
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
     args = parser.parse_args()
     if args.source.resolve() == args.target.resolve():
         parser.error("输入和输出路径必须不同。")
-    if args.target.suffix.lower() not in (".png", ".avif"):
-        parser.error("输出扩展名必须是 .png 或 .avif。")
+    if args.target.suffix.lower() not in (".png", ".avif", ".heic"):
+        parser.error("输出扩展名必须是 .png、.avif 或 .heic。")
     try:
         print("%d x %d" % stitch(args.source, args.target))
     except StitchError as error:

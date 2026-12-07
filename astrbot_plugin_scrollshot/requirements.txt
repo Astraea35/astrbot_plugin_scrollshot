@@ -1,1 +1,2 @@
 opencv-python-headless>=4.10
+pillow-heif>=1.9

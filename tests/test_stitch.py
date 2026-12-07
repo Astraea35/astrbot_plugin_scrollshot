@@ -5,8 +5,9 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+from pillow_heif import open_heif
 
-from astrbot_plugin_scrollshot.stitch import StitchError, stitch
+from astrbot_plugin_scrollshot.stitch import StitchError, narrow_gray, offset, stitch
 
 
 class StitchTests(unittest.TestCase):
@@ -67,7 +68,40 @@ class StitchTests(unittest.TestCase):
         result = self.capture(positions, expect_retry=True)
         np.testing.assert_array_equal(result, self.page[: 1200 + self.height])
 
+    def test_stationary_page_still_matches_when_fixed_controls_change(self):
+        original = self.render(120)
+        changed = original.copy()
+        changed[:60] = 24
+        changed[-100:] = 36
+        self.assertEqual(offset(narrow_gray(original, self.height), narrow_gray(changed, self.height)), 0)
+
     def test_jump_without_overlap_is_not_joined(self):
         positions = list(range(0, 201, 10)) + [1500] * 50
         with self.assertRaisesRegex(StitchError, "无法对齐"):
             self.capture(positions)
+
+    def test_tall_avif_request_keeps_the_full_canvas_in_heic_or_png(self):
+        height, bottom, width, seam = 2400, 1953, 241, 200
+        page = np.full((height + bottom, width, 3), (42, 120, 196), dtype=np.uint8)
+        page[-80:] = (210, 95, 35)
+        layout = (width, height, 0, bottom, 0, 1, {0: (0, bottom, 0)}, seam)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("astrbot_plugin_scrollshot.stitch.find_positions", return_value=(layout, set())),
+            patch("astrbot_plugin_scrollshot.stitch.frames", return_value=[(0, page[:height]), (1, page[bottom:])]),
+        ):
+            avif = Path(tmp) / "out.avif"
+            png = avif.with_suffix(".png")
+            heic = avif.with_suffix(".heic")
+            self.assertEqual(stitch(Path("fixture.mp4"), avif, color={}, png_fallback=png), (width, len(page)))
+            self.assertFalse(avif.exists())
+            self.assertFalse(png.exists())
+            decoded = np.asarray(open_heif(heic, bgr_mode=True)).astype(np.int16)
+            self.assertEqual(decoded.shape, page.shape)
+            self.assertLess(np.max(np.abs(decoded[-30, 100] - page[-30, 100])), 8)
+
+            heic.unlink()
+            with patch("astrbot_plugin_scrollshot.stitch.encode_heic", side_effect=StitchError("encoder unavailable")):
+                stitch(Path("fixture.mp4"), avif, color={}, png_fallback=png)
+            self.assertFalse(heic.exists())
+            np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(png.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR), page)

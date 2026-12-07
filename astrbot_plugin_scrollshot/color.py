@@ -1,7 +1,6 @@
 import json
-import struct
 import subprocess
-import zlib
+from io import BytesIO
 from pathlib import Path
 from threading import Timer
 
@@ -12,8 +11,8 @@ class StitchError(ValueError):
     pass
 
 
-HDR_TRANSFERS = {"smpte2084": 16, "arib-std-b67": 18}
-PRIMARIES = {"bt709": 1, "bt2020": 9, "smpte431": 11, "smpte432": 12}
+HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+AVIF_MAX_HEIGHT = 4352  # AVIF Baseline single-image limit at the plugin's width.
 AVIF_ARGS = (
     "-c:v", "libaom-av1", "-cpu-used", "1", "-crf", "18", "-b:v", "0",
     "-still-picture", "1", "-row-mt", "1",
@@ -48,17 +47,16 @@ def probe(source: Path) -> dict:
     return streams[0]
 
 
-def hdr_frames(source: Path, selected: set[int], width: int, height: int, color: dict):
-    # Use the same decoded frame indices as OpenCV, but keep the original HDR signal at 16 bits.
+def tonemapped_frames(source: Path, selected: set[int], width: int, height: int, color: dict):
     select = "+".join(f"eq(n,{index})" for index in sorted(selected))
-    matrix = color.get("color_space")
-    if matrix in ("bt2020nc", "bt709", "smpte170m", "bt470bg"):
-        matrix_option = f":in_color_matrix={matrix}"
-    elif color.get("color_primaries") == "bt2020" and matrix in (None, "unknown"):
-        matrix_option = ":in_color_matrix=bt2020"
-    else:
-        matrix_option = ""
-    filters = f"select='{select}',scale={width}:{height}:flags=area+accurate_rnd:out_range=pc{matrix_option},format=bgr48le"
+    matrix = ":min=bt2020nc" if color.get("color_space") in (None, "unknown") and color.get("color_primaries") == "bt2020" else ""
+    primaries = ":pin=bt2020" if color.get("color_primaries") in (None, "unknown") and color.get("color_space") == "bt2020nc" else ""
+    # Keep screen UI near SDR white and roll off highlights in linear light.
+    filters = (
+        f"select='{select}',zscale=w={width}:h={height}:t=linear:npl=100{matrix}{primaries},"
+        "format=gbrpf32le,zscale=p=709,tonemap=tonemap=mobius:param=0.85:peak=10,"
+        "zscale=t=iec61966-2-1:r=full:dither=error_diffusion,format=gbrp,format=bgr24"
+    )
     command = [
         "ffmpeg", "-nostdin", "-v", "error", "-threads", "2", "-i", str(source),
         "-map", "0:v:0", "-an", "-sn", "-dn", "-filter_threads", "2", "-vf", filters,
@@ -70,12 +68,12 @@ def hdr_frames(source: Path, selected: set[int], width: int, height: int, color:
         timer.daemon = True
         timer.start()
         try:
-            frame_bytes = width * height * 6
+            frame_bytes = width * height * 3
             for index in sorted(selected):
                 data = process.stdout.read(frame_bytes)
                 if len(data) != frame_bytes:
-                    raise StitchError("HDR 画面解码失败或超时，请裁短录屏后再试。")
-                yield index, np.frombuffer(data, dtype="<u2").reshape(height, width, 3)
+                    raise StitchError("录屏转换为 SDR 失败或超时，请检查 FFmpeg 是否支持 zscale 和 tonemap。")
+                yield index, np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
             if process.wait() != 0:
                 raise StitchError("HDR 画面解码失败，请重新导出录屏。")
         finally:
@@ -84,22 +82,30 @@ def hdr_frames(source: Path, selected: set[int], width: int, height: int, color:
                 process.kill()
 
 
-def tag_hdr_png(data: bytes, primary: str, transfer: str) -> bytes:
-    # PNG cICP belongs immediately after IHDR. PNG is RGB (matrix 0), full range.
-    chunk = b"cICP" + bytes((PRIMARIES[primary], HDR_TRANSFERS[transfer], 0, 1))
-    return data[:33] + struct.pack(">I", 4) + chunk + struct.pack(">I", zlib.crc32(chunk)) + data[33:]
-
-
-def save_avif(png: bytes, target: Path, primary: str, transfer: str) -> None:
-    hdr = transfer in HDR_TRANSFERS
-    matrix = "bt2020nc" if primary == "bt2020" else "bt709"
-    pixel_format = "yuv420p10le" if hdr else "yuv420p"
+def save_avif(png: bytes, target: Path) -> None:
     filters = (
-        f"scale=out_color_matrix={matrix}:out_range=tv,format={pixel_format},"
-        f"setparams=range=limited:color_primaries={primary}:color_trc={transfer}:colorspace={matrix}"
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709"
     )
     run([
         "ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "image2pipe", "-c:v", "png", "-i", "pipe:0",
         "-filter_threads", "2", "-vf", filters, "-frames:v", "1", *AVIF_ARGS,
         "-threads", "4", "-f", "avif", str(target),
     ], timeout=120, input_bytes=png)
+
+
+def encode_heic(canvas: np.ndarray) -> bytes:
+    try:
+        from pillow_heif import from_bytes
+    except ImportError as error:
+        raise StitchError("导出 HEIC 需要安装 pillow-heif。") from error
+
+    height, width = canvas.shape[:2]
+    output = BytesIO()
+    try:
+        from_bytes("BGR", (width, height), memoryview(canvas)).save(
+            output, quality=80, chroma=420, enc_params={"preset": "fast"},
+        )
+    except (OSError, RuntimeError, ValueError) as error:
+        raise StitchError("HEIC 编码失败，请改用 PNG。") from error
+    return output.getvalue()

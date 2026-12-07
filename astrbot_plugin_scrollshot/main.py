@@ -11,7 +11,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import File, Reply, Video
 from astrbot.api.star import Context, Star
 
-from .color import HDR_TRANSFERS, StitchError, probe
+from .color import StitchError
 from .stitch import stitch
 
 MAX_BYTES = 60 * 1024 * 1024
@@ -109,12 +109,18 @@ class Main(Star):
                     source = Path(directory) / "source.mp4"
                     url = media.url or (media.file if isinstance(media, Video) else "")
                     await download_video(url, source, attachment=isinstance(media, File))
-                    color = await asyncio.to_thread(probe, source)
-                    hdr = color.get("color_transfer") in HDR_TRANSFERS
-                    suffix = ".avif" if self.settings.get("enable_avif", True) else ".png"
-                    result = Path(directory) / (("长图-HDR" if hdr else "长图") + suffix)
-                    await asyncio.to_thread(stitch, source, result, color=color)
-                    if hdr or suffix == ".avif":
+                    png = Path(directory) / "长图.png"
+                    heic = png.with_suffix(".heic")
+                    if self.settings.get("prefer_heic", False):
+                        result = heic
+                    elif self.settings.get("enable_avif", True):
+                        result = png.with_suffix(".avif")
+                    else:
+                        result = png
+                    await asyncio.to_thread(stitch, source, result, png_fallback=png)
+                    if result != png:
+                        if not result.is_file():
+                            result = heic if heic.is_file() else png
                         await event.bot.call_action(
                             "upload_private_file", user_id=int(event.get_sender_id()),
                             file=await asyncio.to_thread(encode_attachment, result), name=result.name,

@@ -3,6 +3,12 @@
     "description": "导出 AVIF 长图",
     "type": "bool",
     "default": true,
-    "hint": "开启后以文件发送 AVIF。关闭后输出 PNG，HDR PNG 仍以文件发送。"
+    "hint": "开启后以文件发送 AVIF，超过 4352 像素高时改用 HEIC，HEIC 编码失败则发送 PNG 文件。两个选项都关闭时以图片发送 PNG。"
+  },
+  "prefer_heic": {
+    "description": "优先导出 HEIC 长图",
+    "type": "bool",
+    "default": false,
+    "hint": "覆盖 AVIF 设置，长图直接以 .heic 文件发送。HEIC 编码失败时发送 PNG 文件。"
   }
 }
