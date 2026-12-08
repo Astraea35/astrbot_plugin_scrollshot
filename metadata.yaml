@@ -1,6 +1,6 @@
 name: astrbot_plugin_scrollshot
 display_name: 录屏转长图
 desc: 私聊引用 QQ 录屏并发送 /长图，生成 SDR AVIF、HEIC 或 PNG 长图。
-version: v0.2.4
+version: v0.2.5
 author: Astraea35
 repo: https://github.com/Astraea35/astrbot_plugin_scrollshot
