@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 from pillow_heif import open_heif
 
-from astrbot_plugin_scrollshot.stitch import StitchError, narrow_gray, offset, stitch
+from stitch import StitchError, narrow_gray, offset, stitch
 
 
 class StitchTests(unittest.TestCase):
@@ -45,7 +45,7 @@ class StitchTests(unittest.TestCase):
             for index in sorted(selected):
                 yield index, self.render(positions[index], overlay)
 
-        with tempfile.TemporaryDirectory() as tmp, patch("astrbot_plugin_scrollshot.stitch.frames", decode):
+        with tempfile.TemporaryDirectory() as tmp, patch("stitch.frames", decode):
             result = Path(tmp) / "out.png"
             stitch(Path("fixture.mp4"), result, color={})
             if expect_retry:
@@ -87,8 +87,8 @@ class StitchTests(unittest.TestCase):
         layout = (width, height, 0, bottom, 0, 1, {0: (0, bottom, 0)}, seam)
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch("astrbot_plugin_scrollshot.stitch.find_positions", return_value=(layout, set())),
-            patch("astrbot_plugin_scrollshot.stitch.frames", return_value=[(0, page[:height]), (1, page[bottom:])]),
+            patch("stitch.find_positions", return_value=(layout, set())),
+            patch("stitch.frames", return_value=[(0, page[:height]), (1, page[bottom:])]),
         ):
             avif = Path(tmp) / "out.avif"
             png = avif.with_suffix(".png")
@@ -101,7 +101,7 @@ class StitchTests(unittest.TestCase):
             self.assertLess(np.max(np.abs(decoded[-30, 100] - page[-30, 100])), 8)
 
             heic.unlink()
-            with patch("astrbot_plugin_scrollshot.stitch.encode_heic", side_effect=StitchError("encoder unavailable")):
+            with patch("stitch.encode_heic", side_effect=StitchError("encoder unavailable")):
                 stitch(Path("fixture.mp4"), avif, color={}, png_fallback=png)
             self.assertFalse(heic.exists())
             np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(png.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR), page)
